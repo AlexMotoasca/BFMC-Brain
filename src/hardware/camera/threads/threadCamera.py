@@ -174,7 +174,11 @@ class threadCamera(ThreadWithStop):
         try:
             recordRecv = self.recordSubscriber.receive()
             if recordRecv is not None:
-                self._handleRecordToggle(bool(recordRecv))
+                if isinstance(recordRecv, str):
+                    enable = recordRecv.strip().lower() in ("true", "1", "yes", "on")
+                else:
+                    enable = bool(recordRecv)
+                self._handleRecordToggle(enable)
         except Exception:
             self.logger.exception("Failed to handle the record toggle")
 
