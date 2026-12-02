@@ -1,82 +1,134 @@
 import time
 from src.templates.threadwithstop import ThreadWithStop
-from src.utils.messages.allMessages import SteerMotor, StateChange
+from src.utils.messages.allMessages import (
+    SteerMotor,
+    SpeedMotor,
+    StateChange,
+    serialCamera,
+)
 from src.utils.messages.messageHandlerSender import messageHandlerSender
 from src.utils.messages.messageHandlerSubscriber import messageHandlerSubscriber
 from src.utils.logConfig import get_logger
+from src.utils.sharedFrameBuffer import SharedFrameReader
+from src.autonomy.laneDetector import LaneDetector
+from src.autonomy.debugStream import DebugStreamServer
+
+ENABLE_DEBUG_STREAM = True  # Set False on race day for zero overhead
+# Set to 0 for bench-testing steering first; bump to 10-15 for live track runs
+TEST_SPEED = 0
+# Max steering change (in tenths of a degree) allowed per camera frame
+MAX_STEER_STEP = 25
 
 
 class threadAutonomy(ThreadWithStop):
     def __init__(self, queuesList, debugging=False):
-        super().__init__()
+        super().__init__(pause=0.01)
         self.queuesList = queuesList
         self.debugging = debugging
         self.logger = get_logger("Autonomy")
 
-        # Sender to control steering (-250 to +250, in tenths of a degree)
-        self.steerSender = messageHandlerSender(self.queuesList, SteerMotor)
+        self.lane_detector = LaneDetector()
+        self.frame_reader = None
 
-        # Subscribe to StateChange so this only runs in AUTO mode
+        self.debug_stream = DebugStreamServer(port=5001) if ENABLE_DEBUG_STREAM else None
+        if self.debug_stream is not None:
+            self.debug_stream.start()
+        # Senders for steering (-250..+250) and speed
+        self.steerSender = messageHandlerSender(self.queuesList, SteerMotor)
+        self.speedSender = messageHandlerSender(self.queuesList, SpeedMotor)
+
+        # Subscribe to StateChange and low-res camera stream (512x270 BGR)
         self.stateSubscriber = messageHandlerSubscriber(
             self.queuesList, StateChange, "lastOnly", True
         )
+        self.serialCameraSubscriber = messageHandlerSubscriber(
+            self.queuesList, serialCamera, "lastOnly", True
+        )
+
         self.auto_active = False
         self.current_angle = 0
 
     def _check_auto_mode(self):
-        """Poll StateChange and return whether AUTO mode is still active."""
+        """Poll StateChange and return whether AUTO mode is active."""
         state_msg = self.stateSubscriber.receive()
         if state_msg is not None:
-            self.auto_active = (str(state_msg).upper() == "AUTO")
-            if not self.auto_active:
-                self.current_angle = 0
-                self.steerSender.send("0")
+            was_active = self.auto_active
+            self.auto_active = str(state_msg).upper() == "AUTO"
+
+            if was_active and not self.auto_active:
+                self._stop_car()
+                self.lane_detector.reset()
+                self.logger.info("Exited AUTO mode: car stopped & detector reset.")
+            elif not was_active and self.auto_active:
+                self.lane_detector.reset()
+                self.logger.info("Entered AUTO mode.")
+
         return self.auto_active
 
-    def _smooth_steer(self, target_angle, step=10, delay=0.05):
-        """Ramp steering smoothly from current_angle to target_angle."""
-        while self.current_angle != target_angle:
-            if not self._check_auto_mode():
-                return False
+    def _stop_car(self):
+        """Zero out speed and steering."""
+        self.current_angle = 0
+        self.speedSender.send("0")
+        self.steerSender.send("0")
 
-            diff = target_angle - self.current_angle
-            if abs(diff) <= step:
-                self.current_angle = target_angle
-            else:
-                self.current_angle += step if diff > 0 else -step
+    def _step_steer(self, target_angle):
+        """Non-blocking steering ramp: moves toward target_angle by at most MAX_STEER_STEP."""
+        diff = target_angle - self.current_angle
+        if abs(diff) <= MAX_STEER_STEP:
+            self.current_angle = target_angle
+        else:
+            self.current_angle += MAX_STEER_STEP if diff > 0 else -MAX_STEER_STEP
 
-            self.steerSender.send(str(self.current_angle))
-            time.sleep(delay)
-
-        return True
-
-    def _wait(self, duration, interval=0.05):
-        """Sleep in short increments so mode changes respond immediately."""
-        end_time = time.time() + duration
-        while time.time() < end_time:
-            if not self._check_auto_mode():
-                return False
-            time.sleep(interval)
-        return True
+        self.steerSender.send(str(int(self.current_angle)))
 
     def thread_work(self):
         if not self._check_auto_mode():
-            time.sleep(0.1)
+            time.sleep(0.05)
             return
 
-        # 1. Smoothly steer right to +20.0 deg, hold 1s
-        if not self._smooth_steer(200, step=10, delay=0.04):
-            return
-        if not self._wait(1.0):
+        cam_meta = self.serialCameraSubscriber.receive()
+        if cam_meta is None:
             return
 
-        # 2. Smoothly steer left to -20.0 deg, hold 1s
-        if not self._smooth_steer(-200, step=10, delay=0.04):
-            return
-        if not self._wait(1.0):
-            return
+        try:
+            if self.frame_reader is None:
+                self.frame_reader = SharedFrameReader(
+                    name=cam_meta["shm"],
+                    shape=tuple(cam_meta["shape"]),
+                )
 
-        # 3. Smoothly return to center (0.0 deg), hold 1s
-        if not self._smooth_steer(0, step=10, delay=0.04):
-            return
-        self._wait(1.0)
+            result = self.frame_reader.read()
+            frame = result[0] if isinstance(result, tuple) else result
+            if frame is None:
+                return
+
+            if self.debug_stream is not None:
+                target_steer, debug_view, mask = self.lane_detector.compute_steering(
+                    frame, return_debug=True
+                )
+                self.debug_stream.update(debug_view, mask)
+            else:
+                target_steer = self.lane_detector.compute_steering(frame)
+            self._step_steer(target_steer)
+            self.speedSender.send(str(TEST_SPEED))
+
+            if self.debugging:
+                self.logger.info(
+                    f"target={target_steer:+d} sent={self.current_angle:+d} "
+                    f"L={self.lane_detector.info['left']} R={self.lane_detector.info['right']} "
+                    f"cross={self.lane_detector.info['crossroad']}"
+                )
+        except Exception:
+            self.logger.exception("Autonomy frame processing failed")
+
+    def stop(self):
+        self._stop_car()
+        if self.frame_reader is not None:
+            try:
+                self.frame_reader.close()
+            except Exception:
+                pass
+            self.frame_reader = None
+        if self.debug_stream is not None:
+            self.debug_stream.stop()
+        super().stop()
