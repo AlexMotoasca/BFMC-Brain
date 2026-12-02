@@ -15,7 +15,7 @@ from src.autonomy.debugStream import DebugStreamServer
 
 ENABLE_DEBUG_STREAM = True  # Set False on race day for zero overhead
 # Set to 0 for bench-testing steering first; bump to 10-15 for live track runs
-TEST_SPEED = 0
+TEST_SPEED = 5
 # Max steering change (in tenths of a degree) allowed per camera frame
 MAX_STEER_STEP = 25
 
@@ -26,6 +26,11 @@ class threadAutonomy(ThreadWithStop):
         self.queuesList = queuesList
         self.debugging = debugging
         self.logger = get_logger("Autonomy")
+
+        self.CROSSWALK_STOP_SEC = 3.0      # How long to wait at the stop line
+        self.CROSSWALK_COOLDOWN_SEC = 4.5  # Ignore crosswalk while driving over it
+        self.stop_until = 0.0
+        self.crosswalk_cooldown_until = 0.0
 
         self.lane_detector = LaneDetector()
         self.frame_reader = None
@@ -54,13 +59,16 @@ class threadAutonomy(ThreadWithStop):
         if state_msg is not None:
             was_active = self.auto_active
             self.auto_active = str(state_msg).upper() == "AUTO"
-
             if was_active and not self.auto_active:
                 self._stop_car()
                 self.lane_detector.reset()
+                self.stop_until = 0.0
+                self.crosswalk_cooldown_until = 0.0
                 self.logger.info("Exited AUTO mode: car stopped & detector reset.")
             elif not was_active and self.auto_active:
                 self.lane_detector.reset()
+                self.stop_until = 0.0
+                self.crosswalk_cooldown_until = 0.0
                 self.logger.info("Entered AUTO mode.")
 
         return self.auto_active
@@ -97,7 +105,7 @@ class threadAutonomy(ThreadWithStop):
                     shape=tuple(cam_meta["shape"]),
                 )
 
-            result = self.frame_reader.read()
+            result = self.frame_reader.readLatest()
             frame = result[0] if isinstance(result, tuple) else result
             if frame is None:
                 return
@@ -109,8 +117,26 @@ class threadAutonomy(ThreadWithStop):
                 self.debug_stream.update(debug_view, mask)
             else:
                 target_steer = self.lane_detector.compute_steering(frame)
+
+            now = time.monotonic()
+
+            # Trigger a 3-second stop if a crosswalk is detected outside cooldown
+            if (
+                self.lane_detector.info["crossroad"]
+                and now >= self.stop_until
+                and now >= self.crosswalk_cooldown_until
+            ):
+                self.stop_until = now + self.CROSSWALK_STOP_SEC
+                self.crosswalk_cooldown_until = self.stop_until + self.CROSSWALK_COOLDOWN_SEC
+
+            if now < self.stop_until:
+                target_speed = 0
+                target_steer = 0
+            else:
+                target_speed = TEST_SPEED
+
             self._step_steer(target_steer)
-            self.speedSender.send(str(TEST_SPEED))
+            self.speedSender.send(str(target_speed))
 
             if self.debugging:
                 self.logger.info(
